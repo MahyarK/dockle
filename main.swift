@@ -10,7 +10,7 @@ let thumbMax: CGFloat = 260   // longest thumbnail side, in points
 let hoverDelay = 0.15         // seconds a Dock icon must be hovered before capturing
 let gap: CGFloat = 8
 
-struct Thumb { let id: CGWindowID; let title: String; let image: CGImage; let size: NSSize }   // size in points
+struct Thumb { let id: CGWindowID; let title: String; let image: CGImage; let size: NSSize; let onScreen: Bool }   // size in points
 struct DockHit { let url: URL; let rect: CGRect }   // rect in Cocoa (bottom-left origin) coordinates
 
 // MARK: - Accessibility helpers
@@ -45,15 +45,24 @@ func dockItem(at mouse: NSPoint) -> DockHit? {
     return DockHit(url: url, rect: CGRect(x: r.minX, y: h - r.maxY, width: r.width, height: r.height))
 }
 
+func owner(_ id: CGWindowID) -> pid_t? {
+    (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first?[kCGWindowOwnerPID as String] as? pid_t
+}
+
+/// The AX element for a window. ponytail: AX only lists windows on the current Space, so close/minimize no-op for others.
+func axWindow(_ id: CGWindowID, pid: pid_t) -> AXUIElement? {
+    (ax(AXUIElementCreateApplication(pid), kAXWindowsAttribute) as? [AXUIElement])?.first {
+        var wid: CGWindowID = 0
+        return _AXUIElementGetWindow($0, &wid) == .success && wid == id
+    }
+}
+
 func raiseWindow(pid: pid_t, windowID: CGWindowID) {
-    let app = AXUIElementCreateApplication(pid)
-    for w in (ax(app, kAXWindowsAttribute) as? [AXUIElement]) ?? [] {
-        var id: CGWindowID = 0
-        guard _AXUIElementGetWindow(w, &id) == .success, id == windowID else { continue }
+    if let w = axWindow(windowID, pid: pid) {
         AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         AXUIElementPerformAction(w, kAXRaiseAction as CFString)
     }
-    AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     NSRunningApplication(processIdentifier: pid)?.activate()
 }
 
@@ -78,7 +87,7 @@ func capture(pids: Set<pid_t>) async -> [Thumb] {
         // ScreenCaptureKit refuses windows sitting in other fullscreen/tiled Spaces (error -3811); the deprecated CG call still gets them.
         guard let img = (try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: w), configuration: cfg))
                 ?? CGWindowListCreateImage(.null, .optionIncludingWindow, w.windowID, [.boundsIgnoreFraming, .nominalResolution]) else { continue }
-        thumbs.append(Thumb(id: w.windowID, title: w.title ?? "", image: img, size: NSSize(width: w.frame.width * scale, height: w.frame.height * scale)))
+        thumbs.append(Thumb(id: w.windowID, title: w.title ?? "", image: img, size: NSSize(width: w.frame.width * scale, height: w.frame.height * scale), onScreen: w.isOnScreen))
     }
     return thumbs
 }
@@ -91,7 +100,10 @@ final class Controller: NSObject {
     var keep = CGRect.zero   // the mouse may roam here without closing the preview
     var gen = 0              // bumped on every hover change; stale async work checks it
     var lastMouse = NSPoint.zero
-    var stack = NSStackView()
+    var thumbViews: [CGWindowID: (image: NSButton, title: NSTextField)] = [:]   // live loop updates these in place
+    // Many apps (Slack, Spotify, Electron) only hide a window on close, and the window server reports that exactly like
+    // a minimized window. So remember what we closed. ponytail: grows by one entry per close, fine for a session.
+    var closedAt: [CGWindowID: Date] = [:]
 
     override init() {
         super.init()
@@ -132,10 +144,16 @@ final class Controller: NSObject {
         guard let bundleID = Bundle(url: hit.url)?.bundleIdentifier else { return }
         let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map(\.processIdentifier))
         guard !pids.isEmpty else { return }
+        let appName = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.localizedName ?? ""
         Task { @MainActor [self] in
             var shown = Set<CGWindowID>()
             while g == gen {   // live: re-capture ~5x/s until the hover ends
-                let thumbs = await capture(pids: pids)
+                let thumbs = await capture(pids: pids).map { $0.title.isEmpty ? Thumb(id: $0.id, title: appName, image: $0.image, size: $0.size, onScreen: $0.onScreen) : $0 }.filter { t in
+                    guard let at = closedAt[t.id] else { return true }
+                    guard t.onScreen, at.timeIntervalSinceNow < -1 else { return false }   // 1s grace: still on screen mid-close
+                    closedAt[t.id] = nil   // the app showed it again
+                    return true
+                }
                 guard g == gen else { return }
                 if thumbs.isEmpty { panel.orderOut(nil); return }   // nothing to show; also drops a previous app's stale panel
                 if Set(thumbs.map(\.id)) != shown {          // window set changed: rebuild
@@ -143,10 +161,11 @@ final class Controller: NSObject {
                     layout(thumbs, near: hit.rect)
                 } else {                                      // same windows: swap images in place, buttons survive
                     let byID = Dictionary(uniqueKeysWithValues: thumbs.map { ($0.id, $0) })
-                    for case let b as NSButton in stack.arrangedSubviews {
-                        guard let t = byID[CGWindowID(b.tag)] else { continue }
-                        b.image = image(t)
-                        b.title = t.title
+                    for (id, v) in thumbViews {
+                        guard let t = byID[id] else { continue }
+                        v.image.image = image(t)
+                        v.title.stringValue = t.title
+                        v.image.setAccessibilityLabel(t.title)
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(100))
@@ -157,20 +176,51 @@ final class Controller: NSObject {
     func image(_ t: Thumb) -> NSImage { NSImage(cgImage: t.image, size: t.size) }
 
     func layout(_ thumbs: [Thumb], near item: CGRect) {
-        stack = NSStackView()
+        let stack = NSStackView()
+        thumbViews = [:]
         stack.orientation = .horizontal
+        stack.alignment = .top
         stack.spacing = 12
         stack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         for t in thumbs {
             let img = image(t)
-            let b = NSButton(title: t.title, image: img, target: self, action: #selector(click))
-            b.imagePosition = .imageAbove
+            let b = NSButton(image: img, target: self, action: #selector(click))
             b.isBordered = false
-            b.font = .systemFont(ofSize: 11)
-            b.lineBreakMode = .byTruncatingTail
+            b.setAccessibilityLabel(t.title)
             b.tag = Int(t.id)
-            b.widthAnchor.constraint(equalToConstant: img.size.width).isActive = true
-            stack.addArrangedSubview(b)
+            // Header like a tiny title bar: close, minimize, then the window name.
+            // Controls are siblings of the thumbnail, not subviews: AX treats a button as a leaf and would hide them.
+            let controls: [(String, NSColor, Selector, String)] = [
+                ("xmark.circle.fill", .systemRed, #selector(closeWindow), "Close window"),
+                ("minus.circle.fill", .systemYellow, #selector(minimizeWindow), "Minimize window"),
+            ]
+            let header = NSStackView(views: controls.map { symbol, color, action, label in
+                let c = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: label)!, target: self, action: action)
+                c.isBordered = false
+                c.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+                    .applying(NSImage.SymbolConfiguration(paletteColors: [.white, color]))
+                c.setAccessibilityLabel(label)
+                c.toolTip = label
+                c.tag = Int(t.id)
+                return c
+            })
+            header.spacing = 4
+            let title = NSTextField(labelWithString: t.title)
+            title.font = .systemFont(ofSize: 11, weight: .medium)
+            title.lineBreakMode = .byTruncatingTail
+            title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)   // long titles truncate, never widen the cell
+            header.addArrangedSubview(title)
+            header.setCustomSpacing(6, after: header.arrangedSubviews[1])
+            let cell = NSStackView(views: [header, b])
+            cell.orientation = .vertical
+            cell.alignment = .leading
+            cell.spacing = 6
+            NSLayoutConstraint.activate([
+                b.widthAnchor.constraint(equalToConstant: img.size.width), b.heightAnchor.constraint(equalToConstant: img.size.height),
+                header.widthAnchor.constraint(equalTo: b.widthAnchor),
+            ])
+            thumbViews[t.id] = (b, title)
+            stack.addArrangedSubview(cell)
         }
         let fx = NSVisualEffectView()
         fx.material = .hudWindow
@@ -208,9 +258,22 @@ final class Controller: NSObject {
 
     @objc func click(_ sender: NSButton) {
         let id = CGWindowID(sender.tag)
-        let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first
-        if let pid = info?[kCGWindowOwnerPID as String] as? pid_t { raiseWindow(pid: pid, windowID: id) }
+        if let pid = owner(id) { raiseWindow(pid: pid, windowID: id) }
         hide()
+    }
+
+    // The panel stays open after these; the live loop drops or updates the thumbnail on its next pass.
+    @objc func closeWindow(_ sender: NSButton) {
+        let id = CGWindowID(sender.tag)
+        guard let pid = owner(id), let w = axWindow(id, pid: pid), let close = ax(w, kAXCloseButtonAttribute),
+              AXUIElementPerformAction(close as! AXUIElement, kAXPressAction as CFString) == .success else { return }
+        closedAt[id] = Date()
+    }
+
+    @objc func minimizeWindow(_ sender: NSButton) {
+        let id = CGWindowID(sender.tag)
+        guard let pid = owner(id), let w = axWindow(id, pid: pid) else { return }
+        AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
     }
 }
 

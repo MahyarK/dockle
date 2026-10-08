@@ -104,6 +104,7 @@ final class Controller: NSObject {
     // Many apps (Slack, Spotify, Electron) only hide a window on close, and the window server reports that exactly like
     // a minimized window. So remember what we closed. ponytail: grows by one entry per close, fine for a session.
     var closedAt: [CGWindowID: Date] = [:]
+    var suppressed: URL?   // right-clicked icon: no preview while its Dock menu may be open, until the next click or another icon
 
     override init() {
         super.init()
@@ -116,6 +117,13 @@ final class Controller: NSObject {
         panel.appearance = NSAppearance(named: .vibrantDark)
         // ponytail: 30 Hz mouse poll instead of event monitors; one code path, works over our own panel too.
         Timer.scheduledTimer(withTimeInterval: 1 / 30, repeats: true) { [self] _ in tick() }
+        // Clicks need a monitor, a 30 Hz poll misses short trackpad taps. Right-click or Control-click opens the
+        // Dock menu, so get out of its way; any other click (picking a menu item, clicking away) lifts that.
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [self] e in
+            guard e.type == .rightMouseDown || e.modifierFlags.contains(.control) else { suppressed = nil; return }
+            suppressed = dockItem(at: NSEvent.mouseLocation)?.url
+            if suppressed != nil { hide() }
+        }
     }
 
     func tick() {
@@ -123,6 +131,8 @@ final class Controller: NSObject {
         guard mouse != lastMouse else { return }
         lastMouse = mouse
         if let hit = dockItem(at: mouse) {
+            if hit.url == suppressed { return }
+            suppressed = nil
             guard hit.url != current else { return }
             current = hit.url
             keep = hit.rect

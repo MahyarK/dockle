@@ -26,6 +26,7 @@ On first launch a setup window asks for **Accessibility** (to read the Dock) and
 - Keeps re-capturing while the panel is open, so previews stay live.
 - Clicking a thumbnail raises that window.
 - Each thumbnail has a small title bar with close and minimize buttons and the window name.
+- Right-clicking (or Control-clicking) a Dock icon hides the preview, so the Dock menu stays clear.
 
 No Xcode project, no dependencies — one Swift file built with `swiftc`.
 

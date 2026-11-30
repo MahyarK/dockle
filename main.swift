@@ -200,10 +200,13 @@ final class Controller: NSObject {
             b.tag = Int(t.id)
             // Header like a tiny title bar: close, minimize, then the window name.
             // Controls are siblings of the thumbnail, not subviews: AX treats a button as a leaf and would hide them.
-            let controls: [(String, NSColor, Selector, String)] = [
+            var controls: [(String, NSColor, Selector, String)] = [
                 ("xmark.circle.fill", .systemRed, #selector(closeWindow), "Close window"),
                 ("minus.circle.fill", .systemYellow, #selector(minimizeWindow), "Minimize window"),
             ]
+            if NSScreen.screens.count > 1 {
+                controls.append(("arrow.left.arrow.right.circle.fill", .systemGreen, #selector(pickDisplay), "Move to display"))
+            }
             let header = NSStackView(views: controls.map { symbol, color, action, label in
                 let c = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: label)!, target: self, action: action)
                 c.isBordered = false
@@ -220,7 +223,7 @@ final class Controller: NSObject {
             title.lineBreakMode = .byTruncatingTail
             title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)   // long titles truncate, never widen the cell
             header.addArrangedSubview(title)
-            header.setCustomSpacing(6, after: header.arrangedSubviews[1])
+            header.setCustomSpacing(6, after: header.arrangedSubviews[controls.count - 1])
             let cell = NSStackView(views: [header, b])
             cell.orientation = .vertical
             cell.alignment = .leading
@@ -284,6 +287,35 @@ final class Controller: NSObject {
         let id = CGWindowID(sender.tag)
         guard let pid = owner(id), let w = axWindow(id, pid: pid) else { return }
         AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+    }
+
+    /// Menu of the other displays, by name.
+    @objc func pickDisplay(_ sender: NSButton) {
+        let id = CGWindowID(sender.tag)
+        guard let pid = owner(id), let w = axWindow(id, pid: pid), let r = axRect(w) else { return }
+        let center = NSPoint(x: r.midX, y: NSScreen.screens[0].frame.height - r.midY)   // AX top-left → Cocoa bottom-left
+        let menu = NSMenu()
+        for screen in NSScreen.screens where !screen.frame.contains(center) {
+            let item = menu.addItem(withTitle: "Move to \(screen.localizedName)", action: #selector(moveToDisplay), keyEquivalent: "")
+            item.target = self
+            item.tag = sender.tag
+            item.representedObject = screen
+        }
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    /// Centers the window on the chosen display (shrunk to fit if needed), then brings it forward there.
+    @objc func moveToDisplay(_ item: NSMenuItem) {
+        let id = CGWindowID(item.tag)
+        guard let screen = item.representedObject as? NSScreen, let pid = owner(id), let w = axWindow(id, pid: pid), let r = axRect(w) else { return }
+        let v = screen.visibleFrame
+        var size = CGSize(width: min(r.width, v.width), height: min(r.height, v.height))
+        var pos = CGPoint(x: v.midX - size.width / 2, y: NSScreen.screens[0].frame.height - v.midY - size.height / 2)
+        AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &pos)!)
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
+        raiseWindow(pid: pid, windowID: id)
+        hide()
     }
 }
 

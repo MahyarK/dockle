@@ -25,7 +25,7 @@ On first launch a setup window asks for **Accessibility** (to read the Dock) and
 - After a short hover delay, captures that app's windows with ScreenCaptureKit and shows them as clickable thumbnails in a small panel above the Dock.
 - Keeps re-capturing while the panel is open, so previews stay live.
 - Clicking a thumbnail raises that window.
-- Each thumbnail has a small title bar with close and minimize buttons and the window name.
+- Each thumbnail has a small title bar with close and minimize buttons and the window name. With more than one display, a green button lists the other displays and moves the window to the one you pick.
 - Right-clicking (or Control-clicking) a Dock icon hides the preview, so the Dock menu stays clear.
 
 No Xcode project, no dependencies — one Swift file built with `swiftc`.
